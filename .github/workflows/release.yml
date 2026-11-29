@@ -1,0 +1,51 @@
+# Publishes a release when a version tag is pushed (git tag -a v0.1.0 && git push origin v0.1.0):
+# runs the checks, makes sure the tag matches EDGE_VERSION in edge.sh, and attaches edge.sh as
+# edge-<version>.sh with its SHA-256. Upload that file, byte for byte, to
+# https://getstudioapps.com/edge/edge-<version>.sh, and pin the SHA-256 in each app's installer.
+name: Release
+
+on:
+  push:
+    tags: ["v*.*.*"]
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    uses: ./.github/workflows/ci.yml
+
+  release:
+    needs: checks
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: The tag matches the script's version
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          grep -q "^EDGE_VERSION=\"${version}\"$" edge.sh ||
+            { echo "edge.sh says $(grep '^EDGE_VERSION=' edge.sh), but the tag is ${GITHUB_REF_NAME}" >&2; exit 1; }
+          echo "VERSION=${version}" >> "$GITHUB_ENV"
+      - name: Files and checksum
+        run: |
+          mkdir dist
+          cp edge.sh "dist/edge-${VERSION}.sh"
+          (cd dist && sha256sum "edge-${VERSION}.sh" > "edge-${VERSION}.sh.sha256")
+          {
+            echo "### studio-edge ${VERSION}"
+            echo
+            echo "Pin this in each app's installer:"
+            echo
+            echo '```sh'
+            echo "EDGE_VERSION=\"${VERSION}\""
+            echo "EDGE_SHA256=\"$(cut -d' ' -f1 "dist/edge-${VERSION}.sh.sha256")\""
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" "dist/edge-${VERSION}.sh" "dist/edge-${VERSION}.sh.sha256" \
+            --title "studio-edge ${VERSION}" --notes-file CHANGELOG.md

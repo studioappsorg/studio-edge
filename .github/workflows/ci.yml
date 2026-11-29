@@ -1,0 +1,24 @@
+# Lints the scripts, then runs the edge tests against a real Docker and Caddy.
+# The runner is a throwaway VM, so the tests may take over ports 80 and 443.
+name: Checks
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  edge:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Lint
+        run: shellcheck edge.sh tests/edge-test.sh
+      - name: The Caddy image edge.sh uses
+        run: docker pull caddy:2.10
+      - name: Edge tests
+        run: sudo tests/edge-test.sh
