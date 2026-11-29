@@ -22,3 +22,14 @@ jobs:
         run: docker pull caddy:2.10
       - name: Edge tests
         run: sudo tests/edge-test.sh
+
+  addresses:
+    # Every install address, image and repository name matches the one list of them, in
+    # studioappsorg/studio-checks (addresses.json). Change an address there first.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Addresses match studioappsorg/studio-checks
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/studioappsorg/studio-checks/main/check.py -o "$RUNNER_TEMP/check.py"
+          python3 "$RUNNER_TEMP/check.py" repo . edge
