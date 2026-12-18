@@ -82,11 +82,15 @@ ok "every file is the same, byte for byte"
 [ "$(stat -c %a "$STUDIOAPPS_EDGE_DIR/data/cert.pem")" = 600 ] || bad "the permissions weren't kept"
 [ "$(stat -c %i "$STUDIOAPPS_ROOT/inbox/data/mail.txt")" = "$(stat -c %i "$STUDIOAPPS_ROOT/inbox/data/linked.txt")" ] || bad "the hard link wasn't kept"
 ok "owners, permissions and hard links kept"
-[ "$(stat -c %a "$STUDIOAPPS_VOLUME_KEY")" = 400 ] && [ "$(stat -c %s "$STUDIOAPPS_VOLUME_KEY")" = 64 ] || bad "the key isn't a private 64-byte file"
+if [ "$(stat -c %a "$STUDIOAPPS_VOLUME_KEY")" != 400 ] || [ "$(stat -c %s "$STUDIOAPPS_VOLUME_KEY")" != 64 ]; then
+  bad "the key isn't a private 64-byte file"
+fi
 ok "the key is root's alone"
 grep -q "Requires=studioapps-data.service" "$STUDIOAPPS_SYSTEMD_DIR/docker.service.d/studioapps-data.conf" || bad "Docker doesn't wait for the volume"
 grep -q "ExecStart=/usr/local/bin/studioapps encrypt open" "$STUDIOAPPS_SYSTEMD_DIR/studioapps-data.service" || bad "no boot unit"
-grep -q "enable studioapps-data.service" "$WORK/systemctl.log" && grep -q "^stop docker" "$WORK/systemctl.log" && grep -q "^start docker" "$WORK/systemctl.log" || bad "systemctl wasn't asked right: $(cat "$WORK/systemctl.log")"
+for asked in "enable studioapps-data.service" "^stop docker" "^start docker"; do
+  grep -q "$asked" "$WORK/systemctl.log" || bad "systemctl wasn't asked to $asked: $(cat "$WORK/systemctl.log")"
+done
 ok "it opens at boot, before Docker, which waits for it"
 [ -d "$STUDIOAPPS_ROOT.unencrypted/inbox" ] || bad "the old copy should be kept until finish"
 ok "the old copy is kept until finish"
@@ -109,7 +113,9 @@ ok "close and open again (as at a restart); opening twice is fine"
 
 # Undo puts the old copy back; then set up again and finish.
 e undo --yes >/dev/null
-[ ! -e "$STUDIOAPPS_VOLUME" ] && [ ! -e "$STUDIOAPPS_SYSTEMD_DIR/studioapps-data.service" ] || bad "undo left the volume or its unit"
+if [ -e "$STUDIOAPPS_VOLUME" ] || [ -e "$STUDIOAPPS_SYSTEMD_DIR/studioapps-data.service" ]; then
+  bad "undo left the volume or its unit"
+fi
 grep -q pomegranate "$STUDIOAPPS_ROOT/inbox/data/mail.txt" || bad "undo didn't put the data back"
 grep -q "Not encrypted" <<<"$(e status)" || bad "status after undo"
 ok "undo puts everything back as it was"
