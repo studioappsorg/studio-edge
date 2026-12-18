@@ -25,7 +25,7 @@
 # MIT licence. Source: https://github.com/studioappsorg/studio-edge
 set -euo pipefail
 
-EDGE_VERSION="0.2.0"
+EDGE_VERSION="0.2.1"
 
 # These are fixed on purpose: every app trusts forwarded addresses from EDGE_IP only.
 NETWORK="studioapps"
@@ -514,17 +514,16 @@ cmd_encrypt_status() {
   fi
 }
 
-# A size like 40G, or one worked out: twice what's there now and 5G more, at least 10G.
+# A size like 40G, or one worked out: three-quarters of the disk's free space (after room for the
+# copy), so the mail and files have room to grow; the rest is for Docker's images and the system.
+# Grow it later with `encrypt grow`.
 enc_size() {
   local used_kb free_kb want_kb
   used_kb="$(du -sk "$ENC_ROOT" 2>/dev/null | cut -f1)"
-  want_kb=$(( used_kb * 2 + 5 * 1024 * 1024 ))
-  [ "$want_kb" -ge $((10 * 1024 * 1024)) ] || want_kb=$((10 * 1024 * 1024))
   mkdir -p "$(dirname "$ENC_FILE")"
   free_kb="$(df -Pk "$(dirname "$ENC_FILE")" | awk 'NR==2 {print $4}')"
-  # Leave a tenth of the free space, and room for the copy (the old data stays until finish).
-  if [ "$want_kb" -gt $(( (free_kb - used_kb) * 9 / 10 )) ]; then want_kb=$(( (free_kb - used_kb) * 9 / 10 )); fi
-  [ "$want_kb" -gt $(( used_kb + 1024 * 1024 )) ] || fail "There isn't enough free disk space: $ENC_ROOT holds $((used_kb / 1024)) MB and the volume needs room for it beside the old copy."
+  want_kb=$(( (free_kb - used_kb) * 3 / 4 ))
+  [ "$want_kb" -gt $(( used_kb + 2 * 1024 * 1024 )) ] || fail "There isn't enough free disk space: $ENC_ROOT holds $((used_kb / 1024)) MB, and the volume needs room for it (and 2 GB more) beside the old copy."
   echo "${want_kb}K"
 }
 
