@@ -20,7 +20,29 @@ installer calls and the owner's command.
 | `studioapps edge logs [NAME]` | Caddy's log, or one app's access log |
 | `studioapps edge reload` | Checks the configuration and reloads it |
 | `studioapps edge backup [--to DIR]` | Backs up the certificates and site files (default `/opt/studioapps/backups`) |
+| `studioapps encrypt status` | Whether every app's data (`/opt/studioapps`) is on the encrypted volume |
+| `studioapps encrypt setup [--size 40G] [--yes]` | Moves it onto an encrypted volume: stops the apps for a few minutes, copies, checks every file, swaps it in, and has it open at boot before Docker. The old copy is kept. |
+| `studioapps encrypt finish` | Deletes the old, unencrypted copy, once everything works |
+| `studioapps encrypt undo` | Puts the old copy back instead (before `finish`) |
+| `studioapps encrypt grow --size 80G` | Makes the volume bigger, with the apps running |
 | `studioapps version` | The script's version |
+
+## Encrypted data
+
+`studioapps encrypt setup` puts everything under `/opt/studioapps` (every app's data, its backups,
+the edge's certificates) on an encrypted volume: LUKS2 with AES-256 (XTS), in one file,
+`/var/lib/studioapps/data.luks`. Its key is `/etc/studioapps/data.key` (root's alone, 64 random
+bytes), outside the data and outside every backup. `studioapps-data.service` opens it at boot, and
+Docker waits for it (`docker.service.d/studioapps-data.conf`), so no app ever starts on the empty
+folder underneath, which is also made read-only.
+
+It protects a disk, a snapshot or a copied folder that leaves the server. It doesn't protect a
+running server someone has got into: a server that restarts by itself has to be able to unlock its
+own data. Backups copied off the server are encrypted separately, with a recovery key the owner
+keeps (StudioHub 0.22, Inbox 0.12).
+
+`tests/encrypt-test.sh` checks it all in a folder of its own, with real LUKS where the kernel has
+device-mapper (CI does), never touching the server's own data.
 
 ## On the server
 
