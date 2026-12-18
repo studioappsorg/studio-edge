@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.2.1 — 18 December 2026
+
+- `encrypt setup` without `--size` makes the volume three-quarters of the disk's free space, so
+  mail and files have room to grow (it was twice what's there now, which fills up on a new server).
+
 ## 0.2.0 — 18 December 2026
 
 - **Encrypted data**: `studioapps encrypt setup` moves every app's data (`/opt/studioapps`) onto an
