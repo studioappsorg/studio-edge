@@ -17,11 +17,16 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - name: Lint
-        run: shellcheck edge.sh tests/edge-test.sh
+        run: shellcheck edge.sh tests/edge-test.sh tests/encrypt-test.sh
       - name: The Caddy image edge.sh uses
         run: docker pull caddy:2.10
       - name: Edge tests
         run: sudo tests/edge-test.sh
+      - name: The encrypted data volume (real LUKS2 on the runner)
+        run: |
+          sudo apt-get install -y -q cryptsetup-bin rsync
+          sudo modprobe dm_crypt || true
+          sudo tests/encrypt-test.sh
 
   addresses:
     # Every install address, image and repository name matches the one list of them, in

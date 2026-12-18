@@ -15,12 +15,17 @@
 #   studioapps site add NAME --file PATH               add or replace an app's site file
 #   studioapps site remove NAME                        remove an app's site file
 #   studioapps sites                                   list the sites, and whether each answers
+#   studioapps encrypt status                          is the apps' data on the encrypted volume
+#   studioapps encrypt setup [--size 40G] [--yes]      move every app's data onto an encrypted volume
+#   studioapps encrypt finish                          then delete the old, unencrypted copy
+#   studioapps encrypt undo                            or put the old copy back (before finish)
+#   studioapps encrypt grow --size 80G                 make the volume bigger
 #   studioapps version
 #
 # MIT licence. Source: https://github.com/studioappsorg/studio-edge
 set -euo pipefail
 
-EDGE_VERSION="0.1.0"
+EDGE_VERSION="0.2.0"
 
 # These are fixed on purpose: every app trusts forwarded addresses from EDGE_IP only.
 NETWORK="studioapps"
@@ -40,7 +45,7 @@ say() { printf '\033[1m==>\033[0m %s\n' "$*"; }
 warn() { printf '\033[33mNote:\033[0m %s\n' "$*" >&2; }
 fail() { printf '\033[31mStopped:\033[0m %s\n' "$*" >&2; exit 1; }
 
-usage() { sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,25p' "$0" | sed 's/^# \{0,1\}//'; }
 
 # ---------------------------------------------------------------------------- helpers
 
@@ -421,6 +426,274 @@ cmd_sites() {
   [ "$found" = 1 ] || echo "(no sites yet)"
 }
 
+# ---------------------------------------------------------------------------- encrypted data volume
+#
+# Every Studio app keeps its data under /opt/studioapps. `encrypt setup` moves all of it onto an
+# encrypted volume (LUKS2, AES-256) kept in one file, unlocked at boot before Docker starts, with
+# its key in a root-only file outside the data and outside every backup. Nothing is written to
+# disk unencrypted after that. The old copy is kept until `encrypt finish`, so `encrypt undo` can
+# put it back if anything looks wrong.
+#
+# It protects a disk, a snapshot or a copied folder that leaves the server. It doesn't protect a
+# server someone has got into while it runs: a server that restarts by itself must unlock its own
+# data, so the key is on it. Backups copied off the server are encrypted on their own (StudioHub,
+# Inbox).
+
+ENC_ROOT="${STUDIOAPPS_ROOT:-${EDGE_DIR%/*}}"
+ENC_FILE="${STUDIOAPPS_VOLUME:-/var/lib/studioapps/data.luks}"
+ENC_KEY="${STUDIOAPPS_VOLUME_KEY:-/etc/studioapps/data.key}"
+ENC_NAME="${STUDIOAPPS_VOLUME_NAME:-studioapps-data}"
+ENC_MAPPER="${STUDIOAPPS_MAPPER_DIR:-/dev/mapper}"
+ENC_SYSTEMD="${STUDIOAPPS_SYSTEMD_DIR:-/etc/systemd/system}"
+ENC_OLD="$ENC_ROOT.unencrypted"
+CRYPTSETUP="${STUDIOAPPS_CRYPTSETUP:-cryptsetup}"
+SYSTEMCTL="${STUDIOAPPS_SYSTEMCTL:-systemctl}"
+ENC_STAGE="${STUDIOAPPS_STAGE:-/mnt/studioapps-new}"
+
+enc_device() { printf '%s/%s' "$ENC_MAPPER" "$ENC_NAME"; }
+
+# Whether ENC_ROOT is the encrypted volume, mounted.
+enc_mounted() {
+  local source
+  source="$(findmnt -n -o SOURCE --target "$ENC_ROOT" 2>/dev/null || true)"
+  [ -n "$source" ] && [ "$(findmnt -n -o TARGET --target "$ENC_ROOT" 2>/dev/null)" = "$ENC_ROOT" ] || return 1
+  [ "$(readlink -f "$source")" = "$(readlink -f "$(enc_device)")" ]
+}
+
+enc_loop() { losetup -j "$ENC_FILE" -O NAME -n 2>/dev/null | head -n1; }
+
+need_cryptsetup() {
+  command -v "$CRYPTSETUP" >/dev/null 2>&1 && return
+  if command -v apt-get >/dev/null 2>&1; then
+    say "Installing cryptsetup"
+    DEBIAN_FRONTEND=noninteractive apt-get install -y -q cryptsetup-bin >/dev/null || fail "Couldn't install cryptsetup."
+  else
+    fail "cryptsetup isn't installed."
+  fi
+}
+
+stop_apps() { "$SYSTEMCTL" stop docker.socket docker.service 2>/dev/null || "$SYSTEMCTL" stop docker; }
+start_apps() { "$SYSTEMCTL" start docker.service; }
+
+# Unlock and mount (at boot, from studioapps-data.service). Safe to run again.
+cmd_encrypt_open() {
+  need_root
+  enc_mounted && return 0
+  [ -f "$ENC_FILE" ] || fail "There's no encrypted volume at $ENC_FILE."
+  [ -f "$ENC_KEY" ] || fail "The volume's key isn't at $ENC_KEY."
+  local loop
+  loop="$(enc_loop)"
+  [ -n "$loop" ] || loop="$(losetup --find --show "$ENC_FILE")"
+  [ -e "$(enc_device)" ] || "$CRYPTSETUP" open --type luks2 --key-file "$ENC_KEY" "$loop" "$ENC_NAME"
+  mkdir -p "$ENC_ROOT"
+  mount "$(enc_device)" "$ENC_ROOT"
+}
+
+cmd_encrypt_close() {
+  need_root
+  if enc_mounted; then umount "$ENC_ROOT"; fi
+  if [ -e "$(enc_device)" ]; then "$CRYPTSETUP" close "$ENC_NAME"; fi
+  local loop
+  loop="$(enc_loop)"
+  [ -z "$loop" ] || losetup -d "$loop"
+}
+
+cmd_encrypt_status() {
+  if enc_mounted; then
+    say "Encrypted: $ENC_ROOT is on the encrypted volume ($ENC_FILE)."
+    df -h --output=size,used,avail "$ENC_ROOT" | sed 's/^/    /'
+    if [ -f "$ENC_KEY" ]; then echo "    Key: $ENC_KEY"; else warn "The key file $ENC_KEY is missing: the volume won't open at the next start."; fi
+    if [ -d "$ENC_OLD" ]; then
+      warn "The old, unencrypted copy is still in $ENC_OLD. When everything works, run: studioapps encrypt finish"
+    fi
+  elif [ -f "$ENC_FILE" ]; then
+    warn "There's an encrypted volume at $ENC_FILE, but it isn't open. Open it with: studioapps encrypt open"
+    return 1
+  else
+    say "Not encrypted: $ENC_ROOT is on the server's ordinary disk. Encrypt it with: studioapps encrypt setup"
+  fi
+}
+
+# A size like 40G, or one worked out: twice what's there now and 5G more, at least 10G.
+enc_size() {
+  local used_kb free_kb want_kb
+  used_kb="$(du -sk "$ENC_ROOT" 2>/dev/null | cut -f1)"
+  want_kb=$(( used_kb * 2 + 5 * 1024 * 1024 ))
+  [ "$want_kb" -ge $((10 * 1024 * 1024)) ] || want_kb=$((10 * 1024 * 1024))
+  mkdir -p "$(dirname "$ENC_FILE")"
+  free_kb="$(df -Pk "$(dirname "$ENC_FILE")" | awk 'NR==2 {print $4}')"
+  # Leave a tenth of the free space, and room for the copy (the old data stays until finish).
+  if [ "$want_kb" -gt $(( (free_kb - used_kb) * 9 / 10 )) ]; then want_kb=$(( (free_kb - used_kb) * 9 / 10 )); fi
+  [ "$want_kb" -gt $(( used_kb + 1024 * 1024 )) ] || fail "There isn't enough free disk space: $ENC_ROOT holds $((used_kb / 1024)) MB and the volume needs room for it beside the old copy."
+  echo "${want_kb}K"
+}
+
+enc_write_units() {
+  mkdir -p "$ENC_SYSTEMD/docker.service.d"
+  cat >"$ENC_SYSTEMD/studioapps-data.service" <<UNIT
+[Unit]
+Description=Studio Apps encrypted data volume ($ENC_ROOT)
+DefaultDependencies=no
+After=local-fs.target systemd-udevd.service
+Before=docker.service
+ConditionPathExists=$ENC_FILE
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/bin/studioapps encrypt open
+ExecStop=/usr/local/bin/studioapps encrypt close
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+  # Docker (and so every app) only starts once the volume is open: an app must never start on the
+  # empty folder underneath and think it's a new install.
+  cat >"$ENC_SYSTEMD/docker.service.d/studioapps-data.conf" <<UNIT
+[Unit]
+Requires=studioapps-data.service
+After=studioapps-data.service
+UNIT
+  "$SYSTEMCTL" daemon-reload
+  "$SYSTEMCTL" enable studioapps-data.service >/dev/null 2>&1 || "$SYSTEMCTL" enable studioapps-data.service
+}
+
+enc_remove_units() {
+  rm -f "$ENC_SYSTEMD/docker.service.d/studioapps-data.conf"
+  "$SYSTEMCTL" disable studioapps-data.service >/dev/null 2>&1 || true
+  rm -f "$ENC_SYSTEMD/studioapps-data.service"
+  "$SYSTEMCTL" daemon-reload
+}
+
+cmd_encrypt_setup() {
+  local size="" yes=0
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --size) size="${2:-}"; shift 2 ;;
+      --yes) yes=1; shift ;;
+      *) fail "Unknown option for encrypt setup: $1" ;;
+    esac
+  done
+  need_root
+  enc_mounted && { say "Already encrypted: $ENC_ROOT is on the encrypted volume."; return 0; }
+  [ -e "$ENC_FILE" ] && fail "$ENC_FILE is already there. If it's left from an earlier try, remove it first."
+  [ -e "$ENC_OLD" ] && fail "$ENC_OLD is already there. If it's left from an earlier try, move it away first."
+  [ -d "$ENC_ROOT" ] || mkdir -p "$ENC_ROOT"
+  if mountpoint -q "$ENC_ROOT"; then fail "$ENC_ROOT is a disk of its own. Encrypt that disk instead (this works on a folder)."; fi
+  need_cryptsetup
+  command -v rsync >/dev/null 2>&1 || { DEBIAN_FRONTEND=noninteractive apt-get install -y -q rsync >/dev/null 2>&1 || fail "rsync isn't installed."; }
+  [ -n "$size" ] || size="$(enc_size)"
+  if [ "$yes" -ne 1 ]; then
+    printf 'This moves everything in %s onto an encrypted volume (%s).\nEvery Studio app stops for a few minutes while it copies. Type "encrypt" to go on: ' "$ENC_ROOT" "$size"
+    local answer
+    read -r answer
+    [ "$answer" = "encrypt" ] || fail "Nothing was changed."
+  fi
+
+  say "Making the encrypted volume ($size)"
+  mkdir -p "$(dirname "$ENC_FILE")" "$(dirname "$ENC_KEY")"
+  chmod 700 "$(dirname "$ENC_KEY")"
+  ( umask 077; head -c 64 /dev/urandom >"$ENC_KEY" )
+  chmod 400 "$ENC_KEY"
+  fallocate -l "$size" "$ENC_FILE" 2>/dev/null || truncate -s "$size" "$ENC_FILE"
+  chmod 600 "$ENC_FILE"
+  local loop
+  loop="$(losetup --find --show "$ENC_FILE")"
+  undo_volume() {
+    umount "$ENC_STAGE" 2>/dev/null || true
+    "$CRYPTSETUP" close "$ENC_NAME" 2>/dev/null || true
+    losetup -d "$loop" 2>/dev/null || true
+    rm -f "$ENC_FILE" "$ENC_KEY"
+  }
+  if ! "$CRYPTSETUP" luksFormat --batch-mode --type luks2 --cipher aes-xts-plain64 --key-size 512 \
+      --key-file "$ENC_KEY" "$loop" || ! "$CRYPTSETUP" open --type luks2 --key-file "$ENC_KEY" "$loop" "$ENC_NAME"; then
+    undo_volume
+    fail "Couldn't make the encrypted volume. Nothing was changed."
+  fi
+  mkfs.ext4 -q -L studioapps "$(enc_device)" || { undo_volume; fail "Couldn't format the volume. Nothing was changed."; }
+  mkdir -p "$ENC_STAGE"
+  mount "$(enc_device)" "$ENC_STAGE"
+
+  say "Stopping the apps and copying their data"
+  stop_apps
+  if ! rsync -aHAX --numeric-ids "$ENC_ROOT/" "$ENC_STAGE/"; then
+    undo_volume; start_apps
+    fail "The copy failed. Nothing was changed; the apps are starting again."
+  fi
+  # Checked: every file the same, byte for byte.
+  local differ
+  differ="$(rsync -aHAXn --numeric-ids --checksum --itemize-changes "$ENC_ROOT/" "$ENC_STAGE/" | head -n 5)"
+  if [ -n "$differ" ]; then
+    undo_volume; start_apps
+    fail "The copy didn't match ($differ). Nothing was changed; the apps are starting again."
+  fi
+  umount "$ENC_STAGE"
+  rmdir "$ENC_STAGE" 2>/dev/null || true
+
+  say "Swapping it in"
+  mv "$ENC_ROOT" "$ENC_OLD"
+  mkdir -p "$ENC_ROOT"
+  chmod 755 "$ENC_ROOT"
+  # The empty folder underneath can't be written to, so nothing lands there if the volume isn't open.
+  chattr +i "$ENC_ROOT" 2>/dev/null || true
+  mount "$(enc_device)" "$ENC_ROOT"
+  enc_write_units
+  start_apps
+  say "Done: every app's data is on the encrypted volume, and it opens by itself when the server starts."
+  echo "    Check your apps now. The old, unencrypted copy is in $ENC_OLD:"
+  echo "      studioapps encrypt finish   deletes it, once everything works"
+  echo "      studioapps encrypt undo     puts it back instead"
+}
+
+cmd_encrypt_finish() {
+  need_root
+  enc_mounted || fail "$ENC_ROOT isn't on the encrypted volume, so the old copy is still the real one. Nothing was deleted."
+  [ -d "$ENC_OLD" ] || { say "There's no old copy left."; return 0; }
+  say "Deleting the old, unencrypted copy ($ENC_OLD)"
+  rm -rf --one-file-system "$ENC_OLD"
+  say "Done. On some disks deleted data stays readable until it's written over; for the strongest"
+  echo "    protection, a new server set up encrypted from the start, restored from a backup, is best."
+}
+
+cmd_encrypt_undo() {
+  need_root
+  [ -d "$ENC_OLD" ] || fail "There's no old copy to put back (encrypt finish deleted it)."
+  if [ "${1:-}" != "--yes" ]; then
+    printf 'This puts back the copy from before encrypting. Anything changed since is lost.\nType "undo" to go on: '
+    local answer
+    read -r answer
+    [ "$answer" = "undo" ] || fail "Nothing was changed."
+  fi
+  stop_apps
+  cmd_encrypt_close
+  enc_remove_units
+  chattr -i "$ENC_ROOT" 2>/dev/null || true
+  rmdir "$ENC_ROOT"
+  mv "$ENC_OLD" "$ENC_ROOT"
+  rm -f "$ENC_FILE" "$ENC_KEY"
+  start_apps
+  say "Put back: the apps run from the ordinary disk again."
+}
+
+cmd_encrypt_grow() {
+  local size=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --size) size="${2:-}"; shift 2 ;;
+      *) fail "Unknown option for encrypt grow: $1" ;;
+    esac
+  done
+  need_root
+  [ -n "$size" ] || fail "Say how big: studioapps encrypt grow --size 80G"
+  enc_mounted || fail "The encrypted volume isn't open."
+  truncate -s "$size" "$ENC_FILE"
+  losetup -c "$(enc_loop)"
+  "$CRYPTSETUP" resize --key-file "$ENC_KEY" "$ENC_NAME"
+  resize2fs "$(enc_device)" >/dev/null
+  say "The volume is now $size."
+  df -h --output=size,used,avail "$ENC_ROOT" | sed 's/^/    /'
+}
+
 main() {
   local group="${1:-help}"
   [ $# -gt 0 ] && shift
@@ -445,6 +718,19 @@ main() {
         *) usage; exit 2 ;;
       esac ;;
     sites) need_docker; cmd_sites ;;
+    encrypt)
+      local cmd="${1:-status}"
+      [ $# -gt 0 ] && shift
+      case "$cmd" in
+        status) cmd_encrypt_status ;;
+        setup) cmd_encrypt_setup "$@" ;;
+        finish) cmd_encrypt_finish ;;
+        undo) cmd_encrypt_undo "$@" ;;
+        grow) cmd_encrypt_grow "$@" ;;
+        open) cmd_encrypt_open ;;
+        close) cmd_encrypt_close ;;
+        *) usage; exit 2 ;;
+      esac ;;
     version | --version) echo "$EDGE_VERSION" ;;
     help | -h | --help) usage ;;
     *) usage; exit 2 ;;

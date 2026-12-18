@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.2.0 — 18 December 2026
+
+- **Encrypted data**: `studioapps encrypt setup` moves every app's data (`/opt/studioapps`) onto an
+  encrypted volume (LUKS2, AES-256), opened at boot before Docker, which waits for it. The copy is
+  checked file by file; the old copy is kept until `encrypt finish`, and `encrypt undo` puts it
+  back. Also `encrypt status` and `encrypt grow`.
+- `tests/encrypt-test.sh`: 12 checks, with real LUKS2 in CI.
+
 ## 0.1.0 — 25 November 2026
 
 The first release: one Caddy for every Studio app on a server.
